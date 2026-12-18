@@ -221,3 +221,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# BLACKBOX private files
+.env
+.env.*
+!.env.example
+.venv/
+.venv312/
+__pycache__/
+.pytest_cache/
+.DS_Store
+.streamlit/secrets.toml
+local_runs/
+private_logs/
+*.log
