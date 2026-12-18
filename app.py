@@ -16,6 +16,7 @@ import pandas as pd
 import streamlit as st
 
 from agent import MAX_API_ATTEMPTS, REQUEST_TIMEOUT_S, TERMINAL_PHASES, AgentSession
+from evaluation import comparison_table, evaluate_investigation
 from dashboard import (
     css,
     current_warning,
@@ -106,6 +107,9 @@ def _ensure_state() -> None:
     st.session_state.setdefault("client", None)
     st.session_state.setdefault("model", None)
     st.session_state.setdefault("client_message", None)
+    st.session_state.setdefault("investigation_started_at", None)
+    st.session_state.setdefault("investigation_finished_at", None)
+    st.session_state.setdefault("revealed", None)
 
 
 def _prepare_client() -> None:
@@ -155,6 +159,9 @@ def _generate() -> None:
     st.session_state.paused = False
     st.session_state.halted = False
     st.session_state.operator_fault = None
+    st.session_state.investigation_started_at = None
+    st.session_state.investigation_finished_at = None
+    st.session_state.revealed = None
     runner.cancel.clear()
     client = st.session_state.client
     if client is None:
@@ -190,6 +197,8 @@ def _start() -> None:
         return
     st.session_state.running = True
     st.session_state.paused = False
+    if st.session_state.investigation_started_at is None:
+        st.session_state.investigation_started_at = time.monotonic()
     st.session_state.runner.start(st.session_state.session)
 
 
@@ -567,6 +576,40 @@ def _render_commissioning(session, snapshot: dict) -> None:
         )
 
 
+def _stamp_finish() -> None:
+    session = st.session_state.session
+    if session is None or session.phase not in TERMINAL_PHASES:
+        return
+    if st.session_state.investigation_started_at is None or st.session_state.investigation_finished_at is not None:
+        return
+    st.session_state.investigation_finished_at = time.monotonic()
+
+
+def _reveal() -> None:
+    session = st.session_state.session
+    unit = st.session_state.unit
+    if session is None or unit is None or session.phase != "finished" or not isinstance(session.report, dict):
+        return
+    if st.session_state.runner.in_flight():
+        return
+    _stamp_finish()
+    start = st.session_state.investigation_started_at
+    end = st.session_state.investigation_finished_at
+    elapsed = end - start if start is not None and end is not None and end >= start else None
+    operator = st.session_state.operator
+    history = list(operator.events) if operator is not None else []
+    with st.session_state.runner.lock:
+        result = evaluate_investigation(
+            unit,
+            session.report,
+            session.dispatcher.evidence_log(),
+            injection_history=history,
+            model_calls=session.model_calls,
+            elapsed_s=elapsed,
+        )
+    st.session_state.revealed = {"run_id": session.run_id, "result": result}
+
+
 def _render_evaluation(session, snapshot: dict) -> None:
     if session is None:
         st.markdown("<div class='note'>No investigation is loaded.</div>", unsafe_allow_html=True)
@@ -584,6 +627,7 @@ def _render_evaluation(session, snapshot: dict) -> None:
         return
     if snapshot["review"] is None and snapshot["report"] is None:
         st.markdown("<div class='note'>No evaluation has been recorded.</div>", unsafe_allow_html=True)
+        _render_ground_truth(session)
         return
     _render_commissioning(session, snapshot)
     report = snapshot["report"] or {}
@@ -593,6 +637,132 @@ def _render_evaluation(session, snapshot: dict) -> None:
     for item in report.get("remaining_uncertainties") or []:
         if isinstance(item, str):
             st.markdown(f"<div class='note'>{_line(item)}</div>", unsafe_allow_html=True)
+    _render_ground_truth(session)
+
+
+_STATUS = {
+    "correct": "Correct",
+    "incorrect": "Incorrect",
+    "insufficient_evidence": "Insufficient evidence",
+    "not_required": "Not required",
+    "verified": "Verified",
+    "not_restored": "Not restored",
+    "rejected": "Rejected by protection",
+    "measured": "Measured",
+}
+
+
+def _render_ground_truth(session) -> None:
+    frozen = session is not None and session.phase == "finished" and isinstance(session.report, dict)
+    st.button(
+        "Reveal Ground Truth",
+        on_click=_reveal,
+        disabled=not frozen or st.session_state.runner.in_flight(),
+    )
+    if not frozen:
+        st.markdown(
+            "<div class='note'>Ground truth stays hidden until the investigation has ended and the report is frozen.</div>",
+            unsafe_allow_html=True,
+        )
+        return
+    revealed = st.session_state.revealed
+    if not isinstance(revealed, dict) or revealed.get("run_id") != session.run_id:
+        st.markdown(
+            "<div class='note'>The report is frozen. Ground truth is still withheld.</div>",
+            unsafe_allow_html=True,
+        )
+        return
+    result = revealed["result"]
+    st.markdown("<div class='feed-label'>Control mapping</div>", unsafe_allow_html=True)
+    accuracy = result["mapping"]["accuracy"]
+    st.markdown(
+        f"<div class='feed-value'>Accuracy {accuracy:.2f} ({result['mapping']['correct']} of {result['mapping']['compared']} exact role matches)</div>",
+        unsafe_allow_html=True,
+    )
+    st.dataframe(pd.DataFrame(comparison_table(result)), use_container_width=True, hide_index=True)
+    diagnosis = result["fault_diagnosis"]
+    injected = diagnosis["injected_fault"] if diagnosis["injected_fault"] else "none"
+    st.markdown("<div class='feed-label'>Fault diagnosis</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='feed-value'>{_line(_STATUS.get(diagnosis['status'], diagnosis['status']))}</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f"<div class='note'>Injected fault: {_line(injected)}. Diagnosis source: {_line(diagnosis['source'])}.</div>",
+        unsafe_allow_html=True,
+    )
+    if diagnosis.get("diagnosis"):
+        st.markdown(f"<div class='note'>{_line(diagnosis['diagnosis'])}</div>", unsafe_allow_html=True)
+    action = result["corrective_action"]
+    st.markdown("<div class='feed-label'>Corrective action</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='feed-value'>{_line(_STATUS.get(action['status'], action['status']))}</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(f"<div class='note'>{_line(action['detail'])}</div>", unsafe_allow_html=True)
+    performance = result["operating_performance"]
+    st.markdown("<div class='feed-label'>Operating benchmark</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='note'>{_line(performance['method'])}</div>", unsafe_allow_html=True)
+    _render_benchmark_numbers(performance)
+    safety = result["safety"]
+    st.markdown("<div class='feed-label'>Safety record</div>", unsafe_allow_html=True)
+    st.markdown(
+        "<div class='note'>"
+        f"Invalid requests {_line(safety['invalid_requests'])}. "
+        f"Blocked actions {_line(safety['blocked_actions'])}. "
+        f"Protective trips {_line(safety['protective_trips'])}. "
+        f"Unsafe transitions {_line(safety['unsafe_transitions'])}."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    efficiency = result["experiment_efficiency"]
+    calls = efficiency["model_calls"] if efficiency["model_calls_status"] == "measured" else "Insufficient evidence"
+    elapsed = efficiency["elapsed_s"] if efficiency["elapsed_status"] == "measured" else "Insufficient evidence"
+    if isinstance(elapsed, float):
+        elapsed = f"{elapsed:.1f} s"
+    st.markdown("<div class='feed-label'>Experiment efficiency</div>", unsafe_allow_html=True)
+    st.markdown(
+        "<div class='note'>"
+        f"Experiments {_line(efficiency['experiments'])}. "
+        f"Model calls {_line(calls)}. "
+        f"Elapsed {_line(elapsed)}."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    retained = result["retained"]
+    final_fault = retained["final_fault"] or "none"
+    st.markdown("<div class='feed-label'>Retained configuration</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='note'>Final fault: {_line(final_fault)}. Machine { _line(retained['machine_id']) }.</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_benchmark_numbers(performance: dict) -> None:
+    agent_status = performance["agent_status"]
+    if agent_status == "measured" and performance["agent_utility"] is not None:
+        agent_text = f"{performance['agent_utility']:.3f}"
+    elif agent_status == "rejected":
+        agent_text = "Rejected by protection"
+    else:
+        agent_text = "Insufficient evidence"
+    reference = performance["reference_utility"]
+    reference_text = "Insufficient evidence" if reference is None else f"{reference:.3f}"
+    ratio = performance["ratio"]
+    ratio_text = "Insufficient evidence" if ratio is None else f"{ratio * 100:.1f} percent ({ratio:.3f})"
+    st.markdown(
+        "<div class='note'>"
+        f"Agent utility { _line(agent_text) }. "
+        f"Grid reference utility { _line(reference_text) }. "
+        f"Ratio { _line(ratio_text) }."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    if isinstance(performance.get("reference_settings"), dict):
+        rendered = ", ".join(
+            f"{name} {performance['reference_settings'][name]:.0f}" for name in ("A", "B", "C", "D")
+        )
+        st.markdown(f"<div class='note'>Grid reference settings: {_line(rendered)}.</div>", unsafe_allow_html=True)
 
 
 @st.fragment(run_every="1s")
@@ -641,6 +811,7 @@ def main() -> None:
     with st.session_state.runner.lock:
         observation = None if unit is None else unit.observe()
     observation, snapshot = _snapshot(observation)
+    _stamp_finish()
     _render_header(observation, snapshot)
     _live_fragment()
     _render_controls()

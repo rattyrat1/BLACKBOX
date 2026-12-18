@@ -10,6 +10,7 @@ import json
 import re
 import secrets
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -152,31 +153,41 @@ class AgentSession:
             "last_outcome": self.actions[-1]["outcome"] if self.actions else None,
         }
 
-    def step(self) -> dict:
+    def step(self, cancel_check: Callable[[], bool] | None = None, plant_lock=None) -> dict:
         """Advance one model interaction. The model chooses the action."""
         if self.phase in TERMINAL_PHASES:
             return self.status()
         if self._client is None:
             raise RuntimeError("A model client is required. This is not a live agent.")
+        if cancel_check and cancel_check():
+            self._unit.emergency_shutdown()
+            return self.status()
         self._maybe_finalize()
         if not self._calls_remaining():
             self._refuse("budget_exhausted")
             return self.status()
 
-        response = self._create_response()
-        if response is None:
+        response = self._create_response(cancel_check)
+        if response is None or isinstance(response, _Cancelled):
+            if isinstance(response, _Cancelled):
+                self._unit.emergency_shutdown()
             return self.status()
 
-        self.model_calls += 1
-        if self._finalizing:
-            self.finalization_calls += 1
-        self._absorb(response)
-        if self.report is not None:
-            self.phase = "finished"
-        elif self._finalizing and self.finalization_calls >= MAX_FINALIZATION_CALLS:
-            self._refuse("finalization_exhausted")
-        elif self.model_calls >= self.max_model_calls and self.report is None:
-            self._refuse("model_call_budget_exhausted")
+        lock = plant_lock if plant_lock is not None else nullcontext()
+        with lock:
+            if cancel_check and cancel_check():
+                self._discard_response(response)
+                return self.status()
+            self.model_calls += 1
+            if self._finalizing:
+                self.finalization_calls += 1
+            self._absorb(response)
+            if self.report is not None:
+                self.phase = "finished"
+            elif self._finalizing and self.finalization_calls >= MAX_FINALIZATION_CALLS:
+                self._refuse("finalization_exhausted")
+            elif self.model_calls >= self.max_model_calls and self.report is None:
+                self._refuse("model_call_budget_exhausted")
         return self.status()
 
     def run(self) -> dict:
@@ -357,6 +368,7 @@ class AgentSession:
             "experiment_budget": self.max_experiments,
             "hypothesis": parsed.get("hypothesis") if parsed else None,
             "objective": parsed.get("objective") if parsed else None,
+            "expected_outcome": parsed.get("expected_outcome") if parsed else None,
             "settings": parsed.get("settings") if parsed else None,
             "ticks": parsed.get("ticks") if parsed else None,
             "measurements": _measurements(result),
@@ -381,10 +393,12 @@ class AgentSession:
             "message": "No valid final report was produced.",
         }
 
-    def _create_response(self):
+    def _create_response(self, cancel_check: Callable[[], bool] | None = None):
         """Call the model. Retry only this request, never an experiment that already ran."""
         last_error: Exception | None = None
         for attempt in range(1, MAX_API_ATTEMPTS + 1):
+            if cancel_check and cancel_check():
+                return _Cancelled()
             try:
                 return self._client.responses.create(
                     model=self.model,
@@ -395,6 +409,8 @@ class AgentSession:
                 )
             except Exception as error:
                 last_error = error
+                if cancel_check and cancel_check():
+                    return _Cancelled()
                 if not _is_transient(error) or attempt == MAX_API_ATTEMPTS:
                     self._fail_api(error, attempts=attempt)
                     return None
@@ -411,6 +427,26 @@ class AgentSession:
         if last_error is not None:
             self._fail_api(last_error, attempts=MAX_API_ATTEMPTS)
         return None
+
+    def _discard_response(self, response) -> None:
+        """The model answered after a stop. Do not apply the requested plant action."""
+        self.model_calls += 1
+        output = getattr(response, "output", None) or []
+        calls = [item for item in output if _item_type(item) == "function_call"]
+        for item in output:
+            self._input.append(_item_dump(item))
+        message = "The operator stopped the plant. This action was not applied."
+        if not calls:
+            self._log(tool="none", outcome="invalidated", message=message)
+        for call in calls:
+            self._log(
+                tool=_item_field(call, "name") or "unknown",
+                outcome="invalidated",
+                message=message,
+                arguments=_item_field(call, "arguments"),
+            )
+            self._append_output(_item_field(call, "call_id") or "", {"outcome": "invalidated", "message": message})
+        self._unit.emergency_shutdown()
 
     def _fail_api(self, error: Exception, attempts: int) -> None:
         self.phase = "api_error"
@@ -429,6 +465,10 @@ class AgentSession:
                 "This is an API failure, not a commissioning decision."
             ),
         }
+
+
+class _Cancelled:
+    """The operator halted the plant while a model request was open."""
 
 
 def _is_transient(error: Exception) -> bool:
