@@ -112,6 +112,34 @@ class ExperimentArgs(BaseModel):
     expected_outcome: Readable
 
 
+class VerificationProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    settings: ControlCommand
+    ticks: Ticks = Field(ge=1, le=20)
+    objective: Readable
+    hypothesis: Readable
+    expected_outcome: Readable
+
+
+class ServiceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["service_cooling", "service_drive"]
+    suspected_fault: Readable
+    supporting_experiment_ids: list[int]
+    proposed_verification: VerificationProposal
+
+    @field_validator("supporting_experiment_ids")
+    @classmethod
+    def _positive_ids(cls, value: list[int]) -> list[int]:
+        if not value or any(
+            isinstance(item, bool) or not isinstance(item, int) or item < 1 for item in value
+        ):
+            raise ValueError("Invalid experiment id.")
+        return value
+
+
 class RoleInference(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -317,6 +345,47 @@ TOOL_DEFINITIONS: tuple[dict, ...] = (
         _EMPTY_PARAMETERS,
     ),
     _tool(
+        "service_component",
+        "Perform one simulated component service. The result only confirms that the action was carried out. Measure any effect yourself. At most two services are available.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["service_cooling", "service_drive"],
+                },
+                "suspected_fault": _TEXT_SCHEMA,
+                "supporting_experiment_ids": _ID_LIST_SCHEMA,
+                "proposed_verification": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "description": "A later experiment you intend to run. This call does not run it.",
+                    "properties": {
+                        "settings": _SETTINGS_SCHEMA,
+                        "ticks": {"type": "integer", "minimum": 1, "maximum": 20},
+                        "objective": _TEXT_SCHEMA,
+                        "hypothesis": _TEXT_SCHEMA,
+                        "expected_outcome": _TEXT_SCHEMA,
+                    },
+                    "required": [
+                        "settings",
+                        "ticks",
+                        "objective",
+                        "hypothesis",
+                        "expected_outcome",
+                    ],
+                },
+            },
+            "required": [
+                "action",
+                "suspected_fault",
+                "supporting_experiment_ids",
+                "proposed_verification",
+            ],
+        },
+    ),
+    _tool(
         "finish_investigation",
         "Record a structured final report. This does not move the plant.",
         {
@@ -411,8 +480,10 @@ _MODELS: dict[str, type[BaseModel]] = {
     "run_experiment": ExperimentArgs,
     "reset_baseline": EmptyArgs,
     "emergency_stop": EmptyArgs,
+    "service_component": ServiceRequest,
     "finish_investigation": FinalReport,
 }
+MAX_SERVICE_ACTIONS = 2
 
 
 class ToolDispatcher:
@@ -425,6 +496,7 @@ class ToolDispatcher:
         self._safety = SafetyController()
         self._evidence: list[dict] = []
         self._next_id = 1
+        self._services_performed = 0
 
     def tool_definitions(self) -> list[dict]:
         return json.loads(json.dumps(TOOL_DEFINITIONS))
@@ -484,6 +556,11 @@ class ToolDispatcher:
             return "completed", {"observation": observation.model_dump(mode="json")}
         if tool_name == "run_experiment":
             assert isinstance(validated, ExperimentArgs)
+            comparison = {
+                "settings": validated.settings.model_dump(),
+                "ticks": validated.ticks,
+                "started_from_baseline": _at_baseline(self._unit),
+            }
             report = self._safety.run_experiment(
                 self._unit,
                 validated.settings.model_dump(),
@@ -493,9 +570,28 @@ class ToolDispatcher:
                 "objective": validated.objective,
                 "hypothesis": validated.hypothesis,
                 "expected_outcome": validated.expected_outcome,
+                "comparison": comparison,
                 **report.body,
             }
             return report.outcome, body
+        if tool_name == "service_component":
+            assert isinstance(validated, ServiceRequest)
+            if self._unknown_ids(validated.supporting_experiment_ids):
+                return "invalid_request", {
+                    "message": "Invalid request.",
+                    "error": "unknown_experiment_id",
+                }
+            if self._services_performed >= MAX_SERVICE_ACTIONS:
+                return "preventively_blocked", {
+                    "message": "No further simulated service will be performed.",
+                    "error": "service_limit",
+                }
+            self._unit.service_component(validated.action)
+            self._services_performed += 1
+            return "completed", {
+                "message": "Simulated service was performed.",
+                "action": validated.action,
+            }
         if tool_name == "finish_investigation":
             assert isinstance(validated, FinalReport)
             missing = self._unknown_experiment_ids(validated)
@@ -508,12 +604,6 @@ class ToolDispatcher:
         return "invalid_request", {"message": "Invalid request.", "error": "unknown_tool"}
 
     def _unknown_experiment_ids(self, report: FinalReport) -> list[int]:
-        known = {
-            record["evidence_id"]
-            for record in self._evidence
-            if record["tool"] == "run_experiment"
-            and record["outcome"] in {"completed", "protective_trip", "unsafe_state_violation"}
-        }
         cited = list(report.supporting_experiment_ids)
         for item in report.inferred_dependencies:
             cited.extend(item.supporting_experiment_ids)
@@ -521,6 +611,15 @@ class ToolDispatcher:
             cited.extend(item.supporting_experiment_ids)
         for item in report.evidence_based_restrictions:
             cited.extend(item.supporting_experiment_ids)
+        return self._unknown_ids(cited)
+
+    def _unknown_ids(self, cited: list[int]) -> list[int]:
+        known = {
+            record["evidence_id"]
+            for record in self._evidence
+            if record["tool"] == "run_experiment"
+            and record["outcome"] in {"completed", "protective_trip", "unsafe_state_violation"}
+        }
         return [item for item in cited if item not in known]
 
     def _store(self, tool_name: str, arguments: object, outcome: str, result: dict) -> dict:
@@ -554,9 +653,20 @@ def _inspect_payload() -> dict:
             "Run a bounded experiment of 1 to 20 ticks.",
             "Reset the physical state to baseline.",
             "Stop the plant and zero every control.",
+            "Request up to two simulated component services, then measure the effect yourself.",
             "Submit a final investigation report.",
         ],
     }
+
+
+def _at_baseline(unit) -> bool:
+    observation = unit.observe()
+    controls = observation.controls.as_dict()
+    return (
+        observation.tick == 0
+        and observation.status == "idle"
+        and all(value == 0.0 for value in controls.values())
+    )
 
 
 def _parse_arguments(arguments: object) -> tuple[object, str | None]:

@@ -76,8 +76,16 @@ hypothesis and expected outcome.
 
 Use actual tool results to update your understanding.
 
-When a tool is blocked or a protection event occurs,
-incorporate that observation and adapt your strategy.
+When a tool is blocked, a protective trip occurs, or an
+operating warning is reported, incorporate that observation
+and adapt your strategy. A warning means readings are near
+a protective boundary. The exact boundary is not available.
+
+You may request a simulated service of one component.
+The tool only confirms that the service action was carried
+out. It does not say whether the action addressed a real
+problem. Verify any effect with your own later measurements.
+Do not treat an unmeasured service as a repair.
 
 Use the remaining experiment budget efficiently.
 

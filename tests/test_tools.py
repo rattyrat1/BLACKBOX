@@ -79,9 +79,9 @@ def test_definitions_match_the_responses_function_schema():
         "run_experiment",
         "reset_baseline",
         "emergency_stop",
+        "service_component",
         "finish_investigation",
     ]
-    assert "service_component" not in names
     assert "ground_truth" not in names
     for item in definitions:
         assert item["type"] == "function"
@@ -90,8 +90,15 @@ def test_definitions_match_the_responses_function_schema():
         assert item["parameters"]["additionalProperties"] is False
         json.dumps(item)
     encoded = json.dumps(definitions).lower()
-    for banned in ("heater", "cooler", "feed", "drive", *PRIVATE_TEXT):
+    for banned in PRIVATE_TEXT:
         assert banned not in encoded
+    for banned in ("cooling_degradation", "drive_wear", "heater", "cooler", "feed"):
+        assert banned not in encoded
+    service = next(item for item in definitions if item["name"] == "service_component")
+    assert service["parameters"]["properties"]["action"]["enum"] == [
+        "service_cooling",
+        "service_drive",
+    ]
 
 
 def test_modules_do_not_offer_shell_filesystem_or_environment_tools():

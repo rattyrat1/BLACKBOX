@@ -93,6 +93,7 @@ def test_function_call_wiring_and_evidence_feedback():
         "run_experiment",
         "reset_baseline",
         "emergency_stop",
+        "service_component",
         "finish_investigation",
     }
     assert all(tool["type"] == "function" for tool in first["tools"])
@@ -106,7 +107,9 @@ def test_function_call_wiring_and_evidence_feedback():
     assert "call-1" in echoed
     assert "temperature_c" in echoed
     assert session.report is not None
-    assert session.classification == "APPROVED WITH RESTRICTIONS"
+    assert session.review["agent_classification"] == "APPROVED WITH RESTRICTIONS"
+    assert session.classification == "COMMISSIONING REFUSED"
+    assert session.review["downgraded"] is True
     assert session.experiments_used == 1
     assert session.dispatcher.evidence_log()[0]["tool"] == "run_experiment"
 

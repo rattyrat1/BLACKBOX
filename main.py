@@ -16,7 +16,7 @@ from agent import (
     REQUEST_TIMEOUT_S,
     AgentSession,
 )
-from simulator import ProductionUnit
+from simulator import OperatorConsole, ProductionUnit
 
 SMOKE_LABEL = "DETERMINISTIC SIMULATOR SMOKE TEST — not a live Grok agent"
 LIVE_BASE_URL = "https://api.grok.com/v1"
@@ -32,6 +32,16 @@ def main(argv: list[str] | None = None) -> int:
         "--smoke",
         action="store_true",
         help="Exercise local simulator and tools. Not a live agent.",
+    )
+    parser.add_argument(
+        "--inject-after",
+        type=int,
+        help="Inject a hidden fault after this many completed experiments",
+    )
+    parser.add_argument(
+        "--fault",
+        choices=["cooling_degradation", "drive_wear"],
+        help="Hidden fault for the operator to inject",
     )
     args = parser.parse_args(argv)
 
@@ -50,6 +60,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_experiments < 1 or args.max_model_calls < 1:
         print("Budgets must be at least 1.")
         return 2
+    if (args.inject_after is None) != (args.fault is None):
+        print("Provide both --inject-after and --fault, or neither.")
+        return 2
+    if args.inject_after is not None and args.inject_after < 1:
+        print("Injection point must be at least 1.")
+        return 2
 
     seed = secrets.randbits(31) if args.random else args.seed
     if args.random:
@@ -61,13 +77,23 @@ def main(argv: list[str] | None = None) -> int:
         print(error)
         return 1
 
+    unit = ProductionUnit(seed)
+    operator = None
+    if args.fault is not None:
+        operator = OperatorConsole(unit)
+        operator.arm(args.fault, args.inject_after)
+        print(
+            "Operator armed a hidden action after "
+            f"{args.inject_after} completed experiments."
+        )
     session = AgentSession(
-        ProductionUnit(seed),
+        unit,
         client,
         model=model,
         max_experiments=args.max_experiments,
         max_model_calls=args.max_model_calls,
         printer=print_action,
+        operator=operator,
     )
     record = session.run()
     path = session.save("local_runs")

@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Callable
 
 from prompts import SYSTEM_PROMPT
-from simulator import ProductionUnit
+from safety import review_commissioning
+from simulator import OperatorConsole, ProductionUnit
 from tools import ToolDispatcher
 
 DEFAULT_MAX_EXPERIMENTS = 14
@@ -94,6 +95,7 @@ class AgentSession:
         run_id: str | None = None,
         printer: Callable[[dict], None] | None = None,
         sleeper: Callable[[float], None] | None = None,
+        operator: OperatorConsole | None = None,
     ) -> None:
         if not isinstance(unit, ProductionUnit):
             raise TypeError("AgentSession requires a production unit.")
@@ -107,6 +109,9 @@ class AgentSession:
         self.run_id = run_id or _new_run_id()
         self._printer = printer
         self._sleeper = sleeper or time.sleep
+        self._operator = operator
+        self._completed_runs = 0
+        self.review: dict | None = None
         self.dispatcher = ToolDispatcher(unit)
         self.phase = "investigating"
         self.experiments_used = 0
@@ -186,6 +191,7 @@ class AgentSession:
             "model": self.model,
             "status": self.status(),
             "classification": self.classification,
+            "commissioning_review": self.review,
             "report": self.report,
             "failure": self.failure,
             "evidence": self.dispatcher.evidence_log(),
@@ -301,10 +307,20 @@ class AgentSession:
             self.experiments_used += 1
             if signature:
                 self._seen_experiments[signature] = result["evidence_id"]
+            if outcome == "completed":
+                self._completed_runs += 1
+                if self._operator is not None:
+                    self._operator.after_completed_experiment(self._completed_runs)
         if name == "finish_investigation" and outcome == "completed":
             self.report = result["result"].get("report")
-            recommendation = (self.report or {}).get("commissioning_recommendation")
-            self.classification = CLASSIFICATION.get(recommendation, "COMMISSIONING REFUSED")
+            self.review = review_commissioning(
+                self._unit,
+                self.report or {},
+                self.dispatcher.evidence_log(),
+            )
+            result = json.loads(json.dumps(result))
+            result["result"]["commissioning_review"] = self.review
+            self.classification = self.review["classification"]
         self._log(
             tool=name or "unknown",
             outcome=outcome,
